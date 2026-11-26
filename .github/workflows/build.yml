@@ -34,6 +34,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      - name: Set version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          sed -i.bak -E "s/^VERSION = \"[^\"]*\"/VERSION = \"$v\"/" default_track_setter.py
+          rm default_track_setter.py.bak
+          grep -q "^VERSION = \"$v\"" default_track_setter.py || { echo "failed to set version"; exit 1; }
+          echo "Building version $v"
+
       - name: Build
         run: pyinstaller --noconfirm default_track_setter.spec
 

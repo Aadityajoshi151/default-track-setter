@@ -20,20 +20,29 @@ How changes are written
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import ssl
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
+import urllib.error
+import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
 APP_NAME = "Default Track Setter"
 APP_ID = "DefaultTrackSetter"
-VERSION = "1.0.0"
+VERSION = "1.0.0"          # the Build workflow overwrites this from the release tag
+GITHUB_REPO = "Aadityajoshi151/default-track-setter"
 
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".mov"}
 TMP_TAG = ".dts-tmp"
@@ -1349,6 +1358,225 @@ def write_audio(af: AudioFile) -> str:
          "asf": lambda: _write_asf(tags, af, keys)}[fam]()
         f.save()
     return af.summary() or "no changes"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Self-update from GitHub Releases
+# ═════════════════════════════════════════════════════════════════════════════
+
+RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+MAC_BUNDLE = "Default Track Setter.app"
+EXE_NAME = APP_ID + (".exe" if IS_WIN else "")
+
+
+def parse_version(v: str) -> tuple[int, ...]:
+    """'v1.2.3' → (1, 2, 3, 0). Anything after '-' or '+' is ignored."""
+    core = re.split(r"[-+]", (v or "").strip().lstrip("vV"), maxsplit=1)[0]
+    nums = [int(n) for n in re.findall(r"\d+", core)][:4]
+    return tuple(nums + [0] * (4 - len(nums)))
+
+
+def is_newer(remote: str, local: str = VERSION) -> bool:
+    return parse_version(remote) > parse_version(local)
+
+
+def platform_asset_suffix() -> str | None:
+    """Name ending of the release asset built for this OS / CPU (see .github/workflows/build.yml)."""
+    arch = platform.machine().lower()
+    if IS_WIN and arch in ("amd64", "x86_64"):
+        return "windows-x64.zip"
+    if IS_MAC and arch == "arm64":
+        return "macos-arm64.zip"
+    if sys.platform.startswith("linux") and arch in ("x86_64", "amd64"):
+        return "linux-x64.tar.gz"
+    return None
+
+
+def _ssl_context():
+    try:
+        import certifi              # frozen builds may not find the system's CA store
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def _http_get(url: str, timeout: float = 20, accept: str = "*/*"):
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_ID}-updater/{VERSION}",
+                                               "Accept": accept})
+    return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+
+
+@dataclass
+class ReleaseInfo:
+    version: str
+    name: str
+    notes: str
+    page_url: str
+    asset_name: str = ""
+    asset_url: str = ""
+    asset_size: int = 0
+    asset_digest: str = ""          # "sha256:…" when GitHub provides it
+
+
+def fetch_latest_release() -> ReleaseInfo:
+    try:
+        with _http_get(RELEASES_API, accept="application/vnd.github+json") as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise RuntimeError("no releases have been published yet") from None
+        if e.code == 403:
+            raise RuntimeError("GitHub rate limit reached — try again later") from None
+        raise RuntimeError(f"GitHub returned HTTP {e.code}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"couldn't reach GitHub ({e.reason})") from None
+    tag = data.get("tag_name") or ""
+    rel = ReleaseInfo(version=tag.lstrip("vV"), name=data.get("name") or tag,
+                      notes=data.get("body") or "", page_url=data.get("html_url") or RELEASES_PAGE)
+    suffix = platform_asset_suffix()
+    for a in data.get("assets", []):
+        if suffix and a.get("name", "").endswith(suffix):
+            rel.asset_name, rel.asset_url = a["name"], a["browser_download_url"]
+            rel.asset_size, rel.asset_digest = int(a.get("size") or 0), a.get("digest") or ""
+            break
+    return rel
+
+
+def update_install_target() -> tuple[Path | None, str]:
+    """Where the running app lives, if it can replace itself. Returns (path, reason-if-not)."""
+    if not IS_FROZEN:
+        return None, "You're running from source. Update with git pull instead."
+    exe = Path(sys.executable).resolve()
+    if IS_MAC:
+        target = exe.parents[2]
+        if target.suffix != ".app":
+            return None, "The app isn't inside a .app bundle, so it can't update itself."
+        write_dir = target.parent
+    else:
+        target = write_dir = exe.parent
+        if not (target / "_internal").is_dir():
+            return None, "This install has an unexpected layout, so it can't update itself."
+    try:
+        with tempfile.TemporaryFile(dir=write_dir):
+            pass
+    except OSError:
+        return None, f"No permission to write to {write_dir}."
+    return target, ""
+
+
+def download_update(rel: ReleaseInfo, stage: Path, progress=lambda done, total: None,
+                    cancel: threading.Event | None = None) -> Path:
+    cancel = cancel or threading.Event()
+    dest = stage / rel.asset_name
+    h = hashlib.sha256()
+    try:
+        with _http_get(rel.asset_url, timeout=60) as r, open(dest, "wb") as f:
+            total = int(r.headers.get("Content-Length") or rel.asset_size or 0)
+            done = 0
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                if cancel.is_set():
+                    raise Cancelled()
+                f.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                progress(done, total)
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"download failed ({getattr(e, 'reason', e)})") from None
+    if rel.asset_size and dest.stat().st_size != rel.asset_size:
+        raise RuntimeError("download is incomplete")
+    if rel.asset_digest.startswith("sha256:") and h.hexdigest() != rel.asset_digest[7:].lower():
+        raise RuntimeError("downloaded file failed its checksum")
+    return dest
+
+
+def extract_update(archive: Path, stage: Path) -> Path:
+    """Unpack the downloaded archive and return the new app (the .app bundle or the app folder)."""
+    out = stage / "new"
+    out.mkdir()
+    if IS_MAC:          # ditto keeps the bundle's symlinks, permissions and signatures intact
+        r = run_cmd(["ditto", "-x", "-k", str(archive), str(out)])
+        if r.returncode != 0:
+            raise RuntimeError(last_error_line(r.stderr, default="couldn't unpack the update"))
+        new, exe = out / MAC_BUNDLE, out / MAC_BUNDLE / "Contents" / "MacOS" / APP_ID
+    elif archive.name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(out)
+        new = out / APP_ID
+        exe = new / EXE_NAME
+    else:
+        with tarfile.open(archive) as t:
+            if hasattr(tarfile, "data_filter"):
+                t.extractall(out, filter="data")
+            else:
+                for m in t.getmembers():
+                    if m.name.startswith(("/", "..")) or "/../" in m.name:
+                        raise RuntimeError("update archive contains unsafe paths")
+                t.extractall(out)
+        new = out / APP_ID
+        exe = new / EXE_NAME
+    if not exe.is_file():
+        raise RuntimeError("the update archive doesn't contain the app")
+    return new
+
+
+_UNIX_INSTALLER = """#!/bin/sh
+# Wait for the app to quit, swap in the new version, relaunch it, clean up.
+PID="$1"; NEW="$2"; DST="$3"; STAGE="$4"; EXE="$5"
+while kill -0 "$PID" 2>/dev/null; do sleep 0.5; done
+case "$DST" in
+  *.app)
+    rm -rf "$DST.new"
+    if ditto "$NEW" "$DST.new" && mv "$DST" "$DST.old"; then
+      mv "$DST.new" "$DST" || mv "$DST.old" "$DST"
+    fi
+    [ -d "$DST" ] && rm -rf "$DST.old"
+    rm -rf "$DST.new"
+    xattr -dr com.apple.quarantine "$DST" 2>/dev/null
+    open "$DST" ;;
+  *)
+    cp -a "$NEW/." "$DST/"
+    nohup "$DST/$EXE" >/dev/null 2>&1 & ;;
+esac
+rm -rf "$STAGE"
+"""
+
+_WIN_INSTALLER = r"""@echo off
+rem Wait for the app to quit, copy the new version over it, relaunch it, clean up.
+:wait
+tasklist /FI "PID eq %~1" /NH 2>nul | find " %~1 " >nul && (ping -n 2 127.0.0.1 >nul & goto wait)
+robocopy "%~2" "%~3" /E /R:20 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+start "" "%~3\%~5"
+rmdir /s /q "%~4"
+"""
+
+
+def launch_installer(new: Path, target: Path, stage: Path):
+    """Start a detached helper that replaces `target` with `new` once this process has exited."""
+    env = dict(os.environ)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"      # relaunched app starts fresh
+    orig = env.pop("LD_LIBRARY_PATH_ORIG", None)      # undo PyInstaller's Linux library path
+    if orig:
+        env["LD_LIBRARY_PATH"] = orig
+    else:
+        env.pop("LD_LIBRARY_PATH", None)
+    args = [str(os.getpid()), str(new), str(target), str(stage), EXE_NAME]
+    if IS_WIN:
+        script = stage / "install-update.bat"
+        script.write_text(_WIN_INSTALLER.replace("\n", "\r\n"), encoding="ascii")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen(["cmd", "/d", "/c", "call", str(script)] + args, env=env,
+                         creationflags=flags, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        script = stage / "install-update.sh"
+        script.write_text(_UNIX_INSTALLER, encoding="utf-8")
+        subprocess.Popen(["/bin/sh", str(script)] + args, env=env, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -2732,6 +2960,232 @@ def run_gui(start_folder: str | None = None) -> int:
             if HAVE_MUTAGEN:
                 self.settings.setValue("music_header", self.table.horizontalHeader().saveState())
 
+    # ── updates ────────────────────────────────────────────────────────────
+    class UpdateCheckWorker(QThread):
+        result = Signal(object)                 # ReleaseInfo, or an error string
+
+        def run(self):
+            try:
+                self.result.emit(fetch_latest_release())
+            except Exception as e:  # noqa: BLE001
+                self.result.emit(str(e) or type(e).__name__)
+
+    class UpdateDownloadWorker(QThread):
+        progress = Signal(object, object)       # done, total (bytes — may exceed int32)
+        result = Signal(object)                 # Path of the new app, or an error string
+
+        def __init__(self, rel, stage):
+            super().__init__()
+            self.rel, self.stage = rel, stage
+            self.cancel_ev = threading.Event()
+
+        def run(self):
+            try:
+                archive = download_update(self.rel, self.stage, self.progress.emit, self.cancel_ev)
+                new = extract_update(archive, self.stage)
+                archive.unlink(missing_ok=True)
+                self.result.emit(new)
+            except Cancelled:
+                self.result.emit("cancelled")
+            except Exception as e:  # noqa: BLE001
+                self.result.emit(str(e) or type(e).__name__)
+
+    class UpdateDialog(QtWidgets.QDialog):
+        def __init__(self, main, settings, rel=None):
+            super().__init__(main)
+            self.main, self.settings = main, settings
+            self.rel: ReleaseInfo | None = None
+            self.check_worker = self.dl_worker = None
+            self.stage: Path | None = None
+            self.setWindowTitle(f"{APP_NAME} — Updates")
+            self.resize(620, 480)
+            v = QtWidgets.QVBoxLayout(self)
+            self.head = QtWidgets.QLabel()
+            self.head.setWordWrap(True)
+            v.addWidget(self.head)
+            self.notes = QtWidgets.QTextBrowser()
+            self.notes.setOpenExternalLinks(True)
+            v.addWidget(self.notes, 1)
+            self.note = QtWidgets.QLabel()
+            self.note.setWordWrap(True)
+            self.note.setStyleSheet("color: palette(mid);")
+            v.addWidget(self.note)
+            self.progress = QtWidgets.QProgressBar()
+            self.progress.setVisible(False)
+            v.addWidget(self.progress)
+            self.auto_cb = QtWidgets.QCheckBox("Check for updates automatically when the app starts")
+            self.auto_cb.setChecked(settings.value("auto_update", True, type=bool))
+            self.auto_cb.toggled.connect(lambda on: settings.setValue("auto_update", on))
+            v.addWidget(self.auto_cb)
+
+            h = QtWidgets.QHBoxLayout()
+            self.check_btn = QtWidgets.QPushButton("⟳ Check now")
+            self.check_btn.clicked.connect(self.check)
+            self.page_btn = QtWidgets.QPushButton("Release page")
+            self.page_btn.clicked.connect(self._open_page)
+            self.skip_btn = QtWidgets.QPushButton("Skip this version")
+            self.skip_btn.setToolTip("Don't remind me about this version at startup")
+            self.skip_btn.clicked.connect(self._skip)
+            self.update_btn = QtWidgets.QPushButton("⬇ Update now")
+            self.update_btn.setObjectName("apply")
+            self.update_btn.clicked.connect(self._update)
+            self.close_btn = QtWidgets.QPushButton("Close")
+            self.close_btn.clicked.connect(self.reject)
+            for b in (self.check_btn, self.page_btn, self.skip_btn):
+                h.addWidget(b)
+            h.addStretch(1)
+            h.addWidget(self.update_btn)
+            h.addWidget(self.close_btn)
+            v.addLayout(h)
+
+            if rel is not None:
+                self.show_release(rel)
+            else:
+                self.check()
+
+        def check(self):
+            if self.check_worker or self.dl_worker:
+                return
+            self.rel = None
+            self.head.setText(f"<b>You have version {VERSION}.</b><br>Checking GitHub for a newer release…")
+            self.notes.clear()
+            self.notes.setVisible(False)
+            self.note.setText("")
+            self._buttons()
+            self.check_worker = UpdateCheckWorker()
+            self.check_worker.result.connect(self._checked)
+            self.check_worker.start()
+
+        def _checked(self, res):
+            self.check_worker.wait()
+            self.check_worker = None
+            self.settings.setValue("last_update_check", QtCore.QDateTime.currentDateTime())
+            if isinstance(res, str):
+                self.head.setText(f"<b>You have version {VERSION}.</b><br>"
+                                  f"<span style='color:{RED}'>Couldn't check for updates: {res}</span>")
+                self._buttons()
+                return
+            self.main.set_update_available(res if is_newer(res.version) else None)
+            self.show_release(res)
+
+        def show_release(self, rel):
+            self.rel = rel
+            newer = is_newer(rel.version)
+            if newer:
+                self.head.setText(f"<b>Version {rel.version} is available.</b> You have {VERSION}.")
+            else:
+                self.head.setText(f"<b>You're up to date</b> (version {VERSION}).")
+            self.notes.setVisible(newer and bool(rel.notes.strip()))
+            self.notes.setMarkdown(f"### {rel.name}\n\n{rel.notes}")
+            target, reason = update_install_target()
+            if newer and not rel.asset_url:
+                self.note.setText("This release has no download for your system. "
+                                  "Use <b>Release page</b> to get it.")
+            elif newer and target is None:
+                self.note.setText(reason + ("" if not IS_FROZEN else " Use <b>Release page</b> to download it."))
+            elif newer:
+                self.note.setText("Update now downloads it, closes the app, swaps in the new version "
+                                  "and reopens it. Your settings are kept.")
+            else:
+                self.note.setText("")
+            self._buttons()
+
+        def _can_install(self):
+            return (self.rel is not None and is_newer(self.rel.version) and bool(self.rel.asset_url)
+                    and update_install_target()[0] is not None)
+
+        def _buttons(self):
+            busy = bool(self.check_worker or self.dl_worker)
+            newer = self.rel is not None and is_newer(self.rel.version)
+            self.check_btn.setEnabled(not busy)
+            self.page_btn.setVisible(newer)
+            self.skip_btn.setVisible(newer)
+            self.skip_btn.setEnabled(not busy and newer
+                                     and self.settings.value("skip_version", "") != self.rel.version)
+            self.update_btn.setVisible(self._can_install())
+            self.update_btn.setEnabled(not busy)
+            self.close_btn.setText("Cancel download" if self.dl_worker else "Close")
+
+        def _open_page(self):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(self.rel.page_url if self.rel else RELEASES_PAGE))
+
+        def _skip(self):
+            self.settings.setValue("skip_version", self.rel.version)
+            self.main.set_update_available(None)
+            self.reject()
+
+        def _update(self):
+            if not self._can_install() or self.dl_worker:
+                return
+            self.stage = Path(tempfile.mkdtemp(prefix=f"{APP_ID}-update-"))
+            self.progress.setRange(0, 0)
+            self.progress.setVisible(True)
+            self.note.setText(f"Downloading {self.rel.asset_name}…")
+            self.dl_worker = UpdateDownloadWorker(self.rel, self.stage)
+            self.dl_worker.progress.connect(self._dl_progress)
+            self.dl_worker.result.connect(self._downloaded)
+            self.dl_worker.start()
+            self._buttons()
+
+        def _dl_progress(self, done, total):
+            if total:
+                self.progress.setRange(0, 1000)
+                self.progress.setValue(int(done * 1000 / total))
+                self.progress.setFormat(f"{done / 1e6:.1f} / {total / 1e6:.1f} MB")
+
+        def _downloaded(self, res):
+            self.dl_worker.wait()
+            self.dl_worker = None
+            self.progress.setVisible(False)
+            if isinstance(res, str):
+                shutil.rmtree(self.stage, ignore_errors=True)
+                self.note.setText(f"<span style='color:{RED}'>Update failed: {res}</span>"
+                                  if res != "cancelled" else "Download cancelled.")
+                self._buttons()
+                return
+            self.note.setText("Download complete.")
+            self._buttons()
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, APP_NAME,
+                                        f"Version {self.rel.version} is ready to install.\n\n"
+                                        "The app will close, update and reopen.",
+                                        QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel, self)
+            box.button(QtWidgets.QMessageBox.Ok).setText("Restart now")
+            if box.exec() != QtWidgets.QMessageBox.Ok:
+                shutil.rmtree(self.stage, ignore_errors=True)
+                self.note.setText("Update postponed.")
+                return
+            target, reason = update_install_target()
+            if target is None:
+                shutil.rmtree(self.stage, ignore_errors=True)
+                self.note.setText(reason)
+                return
+            self.accept()
+            if not self.main.close():           # the user kept the app open (unsaved changes)
+                shutil.rmtree(self.stage, ignore_errors=True)
+                self.main.flash("Update postponed: the app wasn't closed.")
+                return
+            try:
+                launch_installer(res, target, self.stage)
+            except OSError as e:
+                QtWidgets.QMessageBox.warning(None, APP_NAME, f"Couldn't start the updater:\n{e}")
+            QtWidgets.QApplication.quit()
+
+        def reject(self):
+            if self.dl_worker:                  # "Cancel download"
+                self.dl_worker.cancel_ev.set()
+                return
+            super().reject()
+
+        def busy(self):
+            return bool(self.check_worker or self.dl_worker)
+
+        def shutdown(self):
+            if self.dl_worker:
+                self.dl_worker.cancel_ev.set()
+            for w in (self.check_worker, self.dl_worker):
+                if w:
+                    w.wait(10000)
+
     # ── main window ────────────────────────────────────────────────────────
     class MainWindow(QtWidgets.QMainWindow):
         def __init__(self):
@@ -2774,6 +3228,8 @@ def run_gui(start_folder: str | None = None) -> int:
             a.setToolTip("Larger text (Ctrl +)")
             self.act_deps = corner.addAction("🧰 Dependencies", self.show_deps)
             self.act_deps.setToolTip("Check, install or update ffmpeg and MKVToolNix")
+            self.act_updates = corner.addAction("⬆ Updates", lambda: self.show_updates())
+            self.act_updates.setToolTip(f"Version {VERSION} — check for a newer release")
             self.act_log = corner.addAction("📝 Log")
             self.act_log.setCheckable(True)
 
@@ -2859,6 +3315,11 @@ def run_gui(start_folder: str | None = None) -> int:
 
             self._update_ui()
             self._update_title()
+
+            self.update_dlg = None
+            self.auto_worker = None
+            if self.settings.value("auto_update", True, type=bool):
+                QtCore.QTimer.singleShot(3000, self._auto_check)
 
         # ── side panel ─────────────────────────────────────────────────────
         def _build_side_panel(self):
@@ -3159,6 +3620,51 @@ def run_gui(start_folder: str | None = None) -> int:
                 self.status_lbl.setText("Cancelling…")
                 self.apply_worker.cancel()
 
+        # ── updates ────────────────────────────────────────────────────────
+        def _auto_check(self):
+            if self.auto_worker or (self.update_dlg and self.update_dlg.isVisible()):
+                return
+            self.auto_worker = UpdateCheckWorker()
+            self.auto_worker.result.connect(self._auto_checked)
+            self.auto_worker.start()
+
+        def _auto_checked(self, res):
+            self.auto_worker.wait()
+            self.auto_worker = None
+            if isinstance(res, str):
+                self.log.appendPlainText(f"Update check failed: {res}")
+                return
+            self.settings.setValue("last_update_check", QtCore.QDateTime.currentDateTime())
+            if not is_newer(res.version):
+                self.log.appendPlainText(f"Up to date (version {VERSION}).")
+                return
+            self.set_update_available(res)
+            self.log.appendPlainText(f"Version {res.version} is available (you have {VERSION}).")
+            if self.settings.value("skip_version", "") != res.version:
+                self.show_updates(res)
+
+        def set_update_available(self, rel):
+            if rel:
+                self.act_updates.setText(f"⬆ Update to {rel.version}")
+                self.act_updates.setToolTip(f"Version {rel.version} is available — you have {VERSION}")
+            else:
+                self.act_updates.setText("⬆ Updates")
+                self.act_updates.setToolTip(f"Version {VERSION} — check for a newer release")
+
+        def show_updates(self, rel=None):
+            dlg = self.update_dlg
+            if dlg and dlg.isVisible():
+                dlg.raise_()
+                dlg.activateWindow()
+                return
+            if dlg and dlg.busy():
+                return
+            self.update_dlg = UpdateDialog(self, self.settings, rel)
+            self.update_dlg.show()
+
+        def flash(self, msg):
+            self._flash(msg)
+
         # ── misc ───────────────────────────────────────────────────────────
         def _tab_changed(self, i):
             self.settings.setValue("tab", i)
@@ -3255,6 +3761,10 @@ def run_gui(start_folder: str | None = None) -> int:
                 self.probe_worker.wait(5000)
             self.music.wait_idle()
             self.music.save_state()
+            if self.update_dlg:
+                self.update_dlg.shutdown()
+            if self.auto_worker:
+                self.auto_worker.wait(10000)
             e.accept()
 
     # ── startup ────────────────────────────────────────────────────────────
@@ -3285,6 +3795,16 @@ def main():
     arg = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
     if "--version" in sys.argv:
         print(f"{APP_NAME} {VERSION}")
+        return 0
+    if "--check-update" in sys.argv:
+        try:
+            rel = fetch_latest_release()
+        except RuntimeError as e:
+            print(f"Update check failed: {e}")
+            return 1
+        state = "newer" if is_newer(rel.version) else "not newer"
+        print(f"Installed {VERSION}; latest release {rel.version} ({state}); "
+              f"download for this system: {rel.asset_name or 'none'}")
         return 0
     return run_gui(arg)
 

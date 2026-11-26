@@ -68,6 +68,21 @@ it and confirms the video, audio and subtitle counts. If anything fails or you
 cancel, the original is left untouched. Forced and SDH flags, chapters,
 attachments and tags are kept.
 
+## Updates
+
+At startup the app checks GitHub Releases for a newer version (turn this off in
+**⬆ Updates**). When one is found, the **⬆ Updates** dialog shows the release notes
+and three choices:
+
+- **Update now** downloads the build for your system and checks it against GitHub's
+  SHA-256 checksum. It then closes the app, swaps in the new version and reopens
+  it. If you have unsaved changes, you're asked first.
+- **Skip this version** stops the startup reminder for that release.
+- **Release page** opens it in your browser.
+
+Click **⬆ Updates** any time to check by hand. Self-update needs write access to
+the app's folder. When running from source, use `git pull`.
+
 ## Requirements
 
 - Python 3.9+ and `pip install PySide6 mutagen` (not needed if you use a prebuilt binary)
@@ -118,10 +133,12 @@ On Linux, Qt may also need `sudo apt install libxcb-cursor0`.
 
 ## Building standalone apps
 
-**On GitHub:** push a tag (`git tag v1.0.0 && git push --tags`) or run the
+**On GitHub:** push a tag (`git tag v1.1.0 && git push --tags`) or run the
 *Build* workflow by hand from the Actions tab. It builds Windows (x64),
 macOS (Apple Silicon) and Linux (x64) packages and attaches them to a GitHub
 Release.
+The tag sets the app's version (`v1.1.0` → 1.1.0), which is what the update
+check compares against. Tags must be plain `vX.Y.Z`.
 
 **Locally**, on the OS you want to build for:
 
