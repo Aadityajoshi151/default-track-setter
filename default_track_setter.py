@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
 Default Track Setter — cross-platform GUI for bulk-editing default audio /
-subtitle tracks and stripping unwanted languages from .mkv / .mp4 / .m4v / .mov.
+subtitle tracks and stripping unwanted languages from .mkv / .mp4 / .m4v / .mov,
+plus a separate Music Tags tab for editing music metadata and cover art.
 
-    pip install PySide6
+    pip install PySide6 mutagen
     python3 default_track_setter.py [folder]
 
 Needs ffmpeg (ffprobe + ffmpeg) and MKVToolNix (mkvmerge + mkvpropedit).
+Music tags are written in place with mutagen (no external tools, nothing online).
 
 How changes are written
   * MKV, defaults only      → mkvpropedit, in place, instant
@@ -17,6 +19,7 @@ How changes are written
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -685,6 +688,9 @@ def probe_file(path: Path, root: Path | None = None) -> MediaFile:
         rel = path.name
     mf = MediaFile(path=path, rel=rel)
     try:
+        need = "mkvmerge" if path.suffix.lower() == ".mkv" else "ffprobe"
+        if not TOOLS.get(need):
+            raise RuntimeError(f"{need} is not installed (see 🧰 Dependencies)")
         if path.suffix.lower() == ".mkv":
             _probe_mkv(mf)
         else:
@@ -700,23 +706,24 @@ def _natural_key(s: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
 
 
-def list_videos(root: Path, recursive: bool) -> list[Path]:
+def list_media(root: Path, recursive: bool, exts: set[str]) -> list[Path]:
+    def ok(p: Path) -> bool:
+        return p.suffix.lower() in exts and not p.name.startswith(".") and TMP_TAG not in p.name
     out = []
     if recursive:
         for dp, dns, fns in os.walk(root):
             dns[:] = [d for d in dns if not d.startswith(".")]
             for fn in fns:
                 p = Path(dp) / fn
-                if _is_video(p):
+                if ok(p):
                     out.append(p)
     else:
-        out = [p for p in root.iterdir() if p.is_file() and _is_video(p)]
+        out = [p for p in root.iterdir() if p.is_file() and ok(p)]
     return sorted(out, key=lambda p: _natural_key(str(p.relative_to(root))))
 
 
-def _is_video(p: Path) -> bool:
-    return (p.suffix.lower() in VIDEO_EXTS and not p.name.startswith(".")
-            and TMP_TAG not in p.name)
+def list_videos(root: Path, recursive: bool) -> list[Path]:
+    return list_media(root, recursive, VIDEO_EXTS)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -965,6 +972,386 @@ def apply_file(mf: MediaFile, progress=lambda p: None, cancel: threading.Event |
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+#  Music tags (mutagen — edits tags in place, never touches the audio data)
+# ═════════════════════════════════════════════════════════════════════════════
+
+try:
+    import mutagen
+    from mutagen.asf import ASFTags
+    from mutagen.flac import FLAC, Picture
+    from mutagen.id3 import APIC, COMM, ID3, Frames as ID3Frames
+    from mutagen.mp4 import MP4Cover, MP4Tags
+    HAVE_MUTAGEN = True
+except ImportError:          # running from source without `pip install mutagen`
+    HAVE_MUTAGEN = False
+
+AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".m4b", ".ogg", ".oga", ".opus",
+              ".wav", ".aif", ".aiff", ".aifc", ".wma"}
+
+# (key, label) — the fields shown in the table and the edit panel
+TAG_FIELDS = [
+    ("title", "Title"), ("artist", "Artist"), ("album", "Album"),
+    ("albumartist", "Album artist"), ("year", "Year"), ("track", "Track"),
+    ("disc", "Disc"), ("genre", "Genre"), ("composer", "Composer"),
+    ("comment", "Comment"),
+]
+TAG_KEYS = [k for k, _ in TAG_FIELDS]
+MULTI_SEP = "; "            # how multi-value tags (e.g. two artists) are shown and split
+NUM_RE = re.compile(r"^\s*(\d*)\s*(?:/\s*(\d*)\s*)?$")   # "3", "3/12", "/12", ""
+
+ID3_MAP = {"title": "TIT2", "artist": "TPE1", "album": "TALB", "albumartist": "TPE2",
+           "year": "TDRC", "track": "TRCK", "disc": "TPOS", "genre": "TCON", "composer": "TCOM"}
+VC_MAP = {"title": "TITLE", "artist": "ARTIST", "album": "ALBUM", "albumartist": "ALBUMARTIST",
+          "year": "DATE", "genre": "GENRE", "composer": "COMPOSER", "comment": "COMMENT"}
+MP4_MAP = {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "albumartist": "aART",
+           "year": "\xa9day", "genre": "\xa9gen", "composer": "\xa9wrt", "comment": "\xa9cmt"}
+ASF_MAP = {"title": "Title", "artist": "Author", "album": "WM/AlbumTitle",
+           "albumartist": "WM/AlbumArtist", "year": "WM/Year", "track": "WM/TrackNumber",
+           "disc": "WM/PartOfSet", "genre": "WM/Genre", "composer": "WM/Composer",
+           "comment": "Description"}
+SINGLE_VALUE = {"year", "track", "disc", "comment"}      # never split on MULTI_SEP
+
+
+def split_num(s: str) -> tuple[str, str]:
+    """'3/12' → ('3', '12'). Raises ValueError for anything that isn't a number pair."""
+    m = NUM_RE.match(s or "")
+    if not m:
+        raise ValueError(f"“{s}” isn't a number (use 3 or 3/12)")
+    return m.group(1) or "", m.group(2) or ""
+
+
+def join_num(n: str, total: str) -> str:
+    return f"{n}/{total}" if total else n
+
+
+def _split_multi(key: str, value: str) -> list[str]:
+    if key in SINGLE_VALUE:
+        return [value]
+    parts = [p.strip() for p in value.split(";")]
+    return [p for p in parts if p] or [value]
+
+
+def image_mime(data: bytes) -> str | None:
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    return None
+
+
+@dataclass
+class AudioFile:
+    path: Path
+    rel: str
+    family: str = ""                    # id3 | vorbis | mp4 | asf
+    fmt: str = ""                       # MP3, FLAC, …
+    duration: float = 0.0
+    bitrate: int = 0
+    sample_rate: int = 0
+    orig: dict = field(default_factory=dict)
+    tags: dict = field(default_factory=dict)        # pending values
+    pictures: list = field(default_factory=list)    # [(data, mime)] as read; [0] = front cover
+    art_set: bool = False                           # cover art has a pending change
+    art_new: tuple | None = None                    # (data, mime) or None = remove
+    error: str = ""
+    status: str = ""                                # "" | ok | fail (last save)
+    status_msg: str = ""
+
+    @property
+    def art_supported(self) -> bool:
+        return self.family in ("id3", "vorbis", "mp4")
+
+    def cover(self) -> tuple | None:
+        if self.art_set:
+            return self.art_new
+        return self.pictures[0] if self.pictures else None
+
+    def set_cover(self, art: tuple | None):
+        orig = self.pictures[0] if self.pictures else None
+        if art is None and not self.pictures:
+            self.art_set, self.art_new = False, None
+        elif art is not None and len(self.pictures) == 1 and orig and orig[0] == art[0]:
+            self.art_set, self.art_new = False, None          # same image as on disk
+        else:
+            self.art_set, self.art_new = True, art
+
+    def changed_keys(self) -> list[str]:
+        return [k for k in TAG_KEYS if self.tags.get(k, "") != self.orig.get(k, "")]
+
+    def is_dirty(self) -> bool:
+        return not self.error and (self.art_set or bool(self.changed_keys()))
+
+    def reset(self):
+        self.tags = dict(self.orig)
+        self.art_set, self.art_new = False, None
+
+    def summary(self) -> str:
+        bits = [dict(TAG_FIELDS)[k].lower() for k in self.changed_keys()]
+        if self.art_set:
+            bits.append("cover removed" if self.art_new is None else "new cover")
+        return ", ".join(bits)
+
+
+def list_audio(root: Path, recursive: bool) -> list[Path]:
+    return list_media(root, recursive, AUDIO_EXTS)
+
+
+# ── per-format readers ────────────────────────────────────────────────────
+
+def _read_id3(tags, af: AudioFile):
+    for key, fid in ID3_MAP.items():
+        fr = tags.get(fid)
+        if fr is None:
+            continue
+        vals = fr.genres if fid == "TCON" else [str(t) for t in fr.text]
+        af.orig[key] = MULTI_SEP.join(v for v in vals if v)
+    comms = tags.getall("COMM")
+    pick = ([c for c in comms if not c.desc]
+            or [c for c in comms if not c.desc.lower().startswith(("itun", "id3v1"))])
+    if pick:
+        af.orig["comment"] = "\n".join(str(t) for t in pick[0].text)
+    pics = tags.getall("APIC")
+    pics.sort(key=lambda p: p.type != 3)        # front cover first
+    af.pictures = [(p.data, p.mime or image_mime(p.data) or "image/jpeg") for p in pics]
+
+
+def _vc_first(tags, *keys) -> list:
+    for k in keys:
+        v = tags.get(k)
+        if v:
+            return v
+    return []
+
+
+def _read_vorbis(f, tags, af: AudioFile):
+    for key, vk in VC_MAP.items():
+        alt = {"albumartist": ("ALBUM ARTIST",), "comment": ("DESCRIPTION",)}.get(key, ())
+        vals = _vc_first(tags, vk, *alt)
+        if vals:
+            af.orig[key] = ("\n" if key == "comment" else MULTI_SEP).join(vals)
+    for key, nk, tks in (("track", "TRACKNUMBER", ("TRACKTOTAL", "TOTALTRACKS")),
+                         ("disc", "DISCNUMBER", ("DISCTOTAL", "TOTALDISCS"))):
+        n = (_vc_first(tags, nk) or [""])[0]
+        total = ""
+        if "/" in n:
+            n, total = (x.strip() for x in n.split("/", 1))
+        total = total or (_vc_first(tags, *tks) or [""])[0]
+        if n or total:
+            af.orig[key] = join_num(n, total)
+    pics = []
+    if isinstance(f, FLAC):
+        pics = list(f.pictures)
+    else:
+        for b64 in tags.get("METADATA_BLOCK_PICTURE", []):
+            try:
+                pics.append(Picture(base64.b64decode(b64)))
+            except Exception:  # noqa: BLE001 — skip a corrupt picture block
+                pass
+    pics.sort(key=lambda p: p.type != 3)
+    af.pictures = [(p.data, p.mime or image_mime(p.data) or "image/jpeg") for p in pics]
+
+
+def _read_mp4(tags, af: AudioFile):
+    for key, atom in MP4_MAP.items():
+        vals = tags.get(atom)
+        if vals:
+            af.orig[key] = ("\n" if key == "comment" else MULTI_SEP).join(str(v) for v in vals)
+    for key, atom in (("track", "trkn"), ("disc", "disk")):
+        v = tags.get(atom)
+        if v:
+            n, total = (list(v[0]) + [0, 0])[:2]
+            af.orig[key] = join_num(str(n) if n else "", str(total) if total else "")
+    af.pictures = [(bytes(c), "image/png" if c.imageformat == MP4Cover.FORMAT_PNG else "image/jpeg")
+                   for c in tags.get("covr", [])]
+
+
+def _read_asf(tags, af: AudioFile):
+    for key, ak in ASF_MAP.items():
+        vals = [str(v) for v in tags.get(ak, [])]
+        if any(vals):
+            af.orig[key] = MULTI_SEP.join(v for v in vals if v)
+
+
+def _family(tags) -> str:
+    if isinstance(tags, ID3):
+        return "id3"
+    if isinstance(tags, MP4Tags):
+        return "mp4"
+    if isinstance(tags, ASFTags):
+        return "asf"
+    return "vorbis"
+
+
+def _family_of(f) -> str:
+    """Family for a file that may have no tags yet."""
+    name = type(f).__name__
+    if name in ("MP3", "EasyMP3", "WAVE", "AIFF", "TrueAudio"):
+        return "id3"
+    if name in ("MP4", "EasyMP4"):
+        return "mp4"
+    if name == "ASF":
+        return "asf"
+    return "vorbis"
+
+
+def _open_audio(path: Path):
+    f = mutagen.File(str(path))
+    if f is None:
+        raise RuntimeError("not a recognised audio file")
+    return f
+
+
+def read_audio(path: Path, root: Path | None = None) -> AudioFile:
+    rel = str(path.relative_to(root)) if root else path.name
+    af = AudioFile(path=path, rel=rel)
+    if not HAVE_MUTAGEN:
+        af.error = "mutagen is not installed"
+        return af
+    try:
+        f = _open_audio(path)
+        info = f.info
+        af.duration = float(getattr(info, "length", 0) or 0)
+        af.bitrate = int(getattr(info, "bitrate", 0) or 0)
+        af.sample_rate = int(getattr(info, "sample_rate", 0) or 0)
+        af.fmt = {"MP4": "M4A", "OggVorbis": "Ogg Vorbis", "OggOpus": "Opus", "OggFLAC": "Ogg FLAC",
+                  "WAVE": "WAV", "ASF": "WMA"}.get(type(f).__name__, type(f).__name__)
+        if af.fmt == "M4A" and "alac" in str(getattr(info, "codec", "")).lower():
+            af.fmt = "M4A (ALAC)"
+        tags = f.tags
+        af.family = _family(tags) if tags is not None else _family_of(f)
+        if tags is not None:
+            {"id3": lambda: _read_id3(tags, af), "mp4": lambda: _read_mp4(tags, af),
+             "asf": lambda: _read_asf(tags, af), "vorbis": lambda: _read_vorbis(f, tags, af)}[af.family]()
+    except Exception as e:  # noqa: BLE001
+        af.error = str(e) or type(e).__name__
+    af.reset()
+    return af
+
+
+# ── writer ────────────────────────────────────────────────────────────────
+
+def _write_id3(tags, af, keys):
+    for key in keys:
+        val = af.tags.get(key, "")
+        if key == "comment":
+            for k in [k for k in tags.keys() if k.startswith("COMM:") and not tags[k].desc]:
+                del tags[k]
+            if val:
+                tags.add(COMM(encoding=3, lang="eng", desc="", text=[val]))
+            continue
+        fid = ID3_MAP[key]
+        tags.delall(fid)
+        if key in ("track", "disc"):
+            val = join_num(*split_num(val))
+        if val:
+            tags.add(ID3Frames[fid](encoding=3, text=_split_multi(key, val)))
+    if af.art_set:
+        tags.delall("APIC")
+        if af.art_new:
+            data, mime = af.art_new
+            tags.add(APIC(encoding=3, mime=mime, type=3, desc="", data=data))
+
+
+def _write_vorbis(f, tags, af, keys):
+    def put(k, vals):
+        if k in tags:
+            del tags[k]
+        if vals:
+            tags[k] = vals
+    for key in keys:
+        val = af.tags.get(key, "")
+        if key in ("track", "disc"):
+            n, total = split_num(val)
+            nk, tk, alt = (("TRACKNUMBER", "TRACKTOTAL", "TOTALTRACKS") if key == "track"
+                           else ("DISCNUMBER", "DISCTOTAL", "TOTALDISCS"))
+            put(nk, [n] if n else [])
+            put(alt, [])
+            put(tk, [total] if total else [])
+            continue
+        if key == "albumartist":
+            put("ALBUM ARTIST", [])
+        if key == "comment":
+            put("DESCRIPTION", [])
+        put(VC_MAP[key], _split_multi(key, val) if val else [])
+    if af.art_set:
+        pic = None
+        if af.art_new:
+            data, mime = af.art_new
+            pic = Picture()
+            pic.type, pic.mime, pic.desc, pic.data = 3, mime, "", data
+        if isinstance(f, FLAC):
+            f.clear_pictures()
+            if pic:
+                f.add_picture(pic)
+        else:
+            for k in ("METADATA_BLOCK_PICTURE", "COVERART", "COVERARTMIME"):
+                put(k, [])
+            if pic:
+                tags["METADATA_BLOCK_PICTURE"] = [base64.b64encode(pic.write()).decode("ascii")]
+
+
+def _write_mp4(tags, af, keys):
+    for key in keys:
+        val = af.tags.get(key, "")
+        if key in ("track", "disc"):
+            atom = "trkn" if key == "track" else "disk"
+            n, total = split_num(val)
+            tags.pop(atom, None)
+            if n or total:
+                tags[atom] = [(int(n or 0), int(total or 0))]
+            continue
+        atom = MP4_MAP[key]
+        tags.pop(atom, None)
+        if key == "genre":
+            tags.pop("gnre", None)
+        if val:
+            tags[atom] = _split_multi(key, val)
+    if af.art_set:
+        tags.pop("covr", None)
+        if af.art_new:
+            data, mime = af.art_new
+            fmt = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
+            tags["covr"] = [MP4Cover(data, imageformat=fmt)]
+
+
+def _write_asf(tags, af, keys):
+    for key in keys:
+        val = af.tags.get(key, "")
+        ak = ASF_MAP[key]
+        if ak in tags:
+            del tags[ak]
+        if key in ("track", "disc"):
+            n, total = split_num(val)
+            val = n if key == "track" else join_num(n, total)   # WMA has no track-total field
+        if val:
+            tags[ak] = _split_multi(key, val)
+
+
+def write_audio(af: AudioFile) -> str:
+    """Write af's pending tag changes in place. Returns a short description; raises on failure."""
+    if not af.path.exists():
+        raise RuntimeError("file no longer exists")
+    keys = af.changed_keys()
+    for k in ("track", "disc"):
+        if k in keys:
+            split_num(af.tags.get(k, ""))           # validate before touching the file
+    f = _open_audio(af.path)
+    if f.tags is None:
+        f.add_tags()
+    tags = f.tags
+    fam = _family(tags)
+    if fam == "id3":
+        _write_id3(tags, af, keys)
+        f.save(v2_version=3 if tags.version[:2] == (2, 3) else 4)
+    else:
+        {"vorbis": lambda: _write_vorbis(f, tags, af, keys),
+         "mp4": lambda: _write_mp4(tags, af, keys),
+         "asf": lambda: _write_asf(tags, af, keys)}[fam]()
+        f.save()
+    return af.summary() or "no changes"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 #  GUI
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -1000,7 +1387,13 @@ def run_gui(start_folder: str | None = None) -> int:
         QPushButton#apply:enabled {{ background: {ORANGE}; color: black; border-radius: 5px; }}
         QGroupBox {{ font-weight: bold; margin-top: 1.2em; }}
         QGroupBox::title {{ subcontrol-origin: margin; left: 6px; padding: 0 3px; }}
-        QGroupBox QLabel, QGroupBox QPushButton, QGroupBox QComboBox, QGroupBox QListWidget {{ font-weight: normal; }}
+        QGroupBox QLabel, QGroupBox QPushButton, QGroupBox QComboBox, QGroupBox QListWidget,
+        QGroupBox QLineEdit, QGroupBox QPlainTextEdit, QGroupBox QToolButton {{ font-weight: normal; }}
+        QLabel#panelhead {{ font-weight: bold; }}
+        QLineEdit#tagedit[changed="true"], QPlainTextEdit#tagedit[changed="true"] {{
+            border: 2px solid {ORANGE}; border-radius: 3px; }}
+        QLabel#cover {{ border: 1px dashed palette(mid); border-radius: 6px; color: palette(mid); }}
+        QLabel#cover[changed="true"] {{ border: 2px solid {ORANGE}; }}
         """
 
     def repolish(w):
@@ -1281,13 +1674,14 @@ def run_gui(start_folder: str | None = None) -> int:
         progress = Signal(int, int)
         finishedProbe = Signal(list)
 
-        def __init__(self, root: Path, recursive: bool):
+        def __init__(self, root: Path, recursive: bool, lister=list_videos, reader=probe_file):
             super().__init__()
             self.root, self.recursive = root, recursive
+            self.lister, self.reader = lister, reader
 
         def run(self):
             try:
-                paths = list_videos(self.root, self.recursive)
+                paths = self.lister(self.root, self.recursive)
             except OSError as e:
                 self.finishedProbe.emit([str(e)])
                 return
@@ -1295,7 +1689,7 @@ def run_gui(start_folder: str | None = None) -> int:
             self.progress.emit(0, len(paths))
             done = 0
             with ThreadPoolExecutor(max_workers=min(6, (os.cpu_count() or 2) + 2)) as ex:
-                futs = {ex.submit(probe_file, p, self.root): i for i, p in enumerate(paths)}
+                futs = {ex.submit(self.reader, p, self.root): i for i, p in enumerate(paths)}
                 for f in as_completed(futs):
                     results[futs[f]] = f.result()
                     done += 1
@@ -1467,7 +1861,10 @@ def run_gui(start_folder: str | None = None) -> int:
             pkgs = missing_packages(missing)
             if missing:
                 self.intro.setText(f"<b>Some required tools are missing:</b> {', '.join(missing)}.<br>"
-                                   "Press <b>Install missing</b> to install them.")
+                                   "Press <b>Install missing</b> to install them."
+                                   + ("<br><span style='color:gray'>The Music Tags tab works without them "
+                                      "— press <b>Continue anyway</b> to use it.</span>"
+                                      if self.startup else ""))
             else:
                 self.intro.setText("<b>All required tools are installed.</b> "
                                    "Use <b>Update</b> to get the latest versions.")
@@ -1491,7 +1888,7 @@ def run_gui(start_folder: str | None = None) -> int:
             self.copy_btn.setVisible(bool(plan.manual))
             self.term_btn.setVisible(IS_MAC and bool(plan.manual) and not plan.cmds)
             if self.startup:
-                self.ok_btn.setEnabled(not missing)
+                self.ok_btn.setText("Continue anyway" if missing else "Continue")
             return missing
 
         def run_action(self, action):
@@ -1550,6 +1947,791 @@ def run_gui(start_folder: str | None = None) -> int:
                 return
             super().accept()
 
+    # ── music tags tab ─────────────────────────────────────────────────────
+    MUSIC_COLS = ([("file", "File")] + TAG_FIELDS
+                  + [("cover", "Cover"), ("format", "Format"), ("length", "Length")])
+    MUSIC_WIDTHS = {"file": 260, "title": 200, "artist": 160, "album": 170, "albumartist": 140,
+                    "year": 60, "track": 60, "disc": 50, "genre": 100, "composer": 130,
+                    "comment": 150, "cover": 55, "format": 130, "length": 60}
+    IMAGE_FILTER = "Images (*.jpg *.jpeg *.png *.webp *.bmp *.gif)"
+
+    def fmt_len(sec: float) -> str:
+        if not sec:
+            return ""
+        s = int(round(sec))
+        h, rem = divmod(s, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+    def fmt_size(n: int) -> str:
+        return f"{n / 1024 / 1024:.1f} MB" if n >= 1024 * 1024 else f"{max(1, n // 1024)} KB"
+
+    def fmt_audio(af: AudioFile, long=False) -> str:
+        bits = [af.fmt]
+        if af.sample_rate:
+            bits.append(f"{af.sample_rate / 1000:g} kHz")
+        if long and af.bitrate:
+            bits.append(f"{af.bitrate // 1000} kbps")
+        return " · ".join(b for b in bits if b)
+
+    class MusicModel(QtCore.QAbstractTableModel):
+        cellEdited = Signal()           # an edit made directly in the table
+
+        def __init__(self):
+            super().__init__()
+            self.files: list[AudioFile] = []
+            self._rows: dict[int, int] = {}
+
+        def set_files(self, files):
+            self.beginResetModel()
+            self.files = files
+            self._rows = {id(af): i for i, af in enumerate(files)}
+            self.endResetModel()
+
+        def replace(self, row, af):
+            self.files[row] = af
+            self._rows = {id(a): i for i, a in enumerate(self.files)}
+            self.row_changed(row)
+
+        def row_changed(self, row):
+            self.dataChanged.emit(self.index(row, 0), self.index(row, len(MUSIC_COLS) - 1))
+
+        def files_changed(self, afs):
+            for af in afs:
+                r = self._rows.get(id(af))
+                if r is not None:
+                    self.row_changed(r)
+
+        def rowCount(self, parent=QtCore.QModelIndex()):
+            return 0 if parent.isValid() else len(self.files)
+
+        def columnCount(self, parent=QtCore.QModelIndex()):
+            return 0 if parent.isValid() else len(MUSIC_COLS)
+
+        def headerData(self, section, orient, role=Qt.DisplayRole):
+            if orient == Qt.Horizontal and role == Qt.DisplayRole:
+                return MUSIC_COLS[section][1]
+            return None
+
+        def flags(self, idx):
+            f = super().flags(idx)
+            if MUSIC_COLS[idx.column()][0] in TAG_KEYS and not self.files[idx.row()].error:
+                f |= Qt.ItemIsEditable
+            return f
+
+        def _text(self, af, key):
+            if key == "file":
+                return af.rel
+            if key in TAG_KEYS:
+                return af.tags.get(key, "")
+            if af.error:
+                return ""
+            if key == "cover":
+                return ("✓" if af.cover() else "") if af.art_supported else "—"
+            if key == "format":
+                return fmt_audio(af)
+            if key == "length":
+                return fmt_len(af.duration)
+            return ""
+
+        def sort_key(self, row, col):
+            af, key = self.files[row], MUSIC_COLS[col][0]
+            if key in ("track", "disc"):
+                try:
+                    n = split_num(af.tags.get(key, ""))[0]
+                except ValueError:
+                    n = ""
+                return (0, int(n)) if n else (1, 0)
+            if key == "length":
+                return (0, af.duration)
+            s = self._text(af, key)
+            return (s == "", _natural_key(s))
+
+        def data(self, idx, role=Qt.DisplayRole):
+            af, key = self.files[idx.row()], MUSIC_COLS[idx.column()][0]
+            if role == Qt.DisplayRole:
+                t = self._text(af, key)
+                return t.replace("\n", " ⏎ ") if key == "comment" else t
+            if role == Qt.EditRole:
+                return self._text(af, key)
+            if role == Qt.ForegroundRole:
+                if af.error or (key == "file" and af.status == "fail"):
+                    return QtGui.QColor(RED)
+                if ((key in TAG_KEYS and af.tags.get(key, "") != af.orig.get(key, ""))
+                        or (key == "cover" and af.art_set) or (key == "file" and af.is_dirty())):
+                    return QtGui.QColor(ORANGE_TXT)
+                if key == "file" and af.status == "ok":
+                    return QtGui.QColor(GREEN)
+                return None
+            if role == Qt.FontRole and key == "file" and af.is_dirty():
+                f = QtGui.QFont()
+                f.setBold(True)
+                return f
+            if role == Qt.TextAlignmentRole and key in ("year", "track", "disc", "cover", "length"):
+                return int(Qt.AlignCenter)
+            if role == Qt.ToolTipRole:
+                if key == "file":
+                    lines = [str(af.path)]
+                    if af.error:
+                        lines.append(f"⚠ Could not read tags: {af.error}")
+                    elif af.is_dirty():
+                        lines.append("Pending: " + af.summary())
+                    elif af.status_msg:
+                        lines.append(("✓ " if af.status == "ok" else "✗ ") + af.status_msg)
+                    return "\n".join(lines)
+                if key == "cover" and not af.art_supported and not af.error:
+                    return "Cover art isn't supported for WMA files"
+                if key in TAG_KEYS:
+                    t = af.tags.get(key, "")
+                    if t != af.orig.get(key, ""):
+                        return f"{t}\n(was: {af.orig.get(key, '') or 'empty'})"
+                    return t or None
+            return None
+
+        def setData(self, idx, value, role=Qt.EditRole):
+            if role != Qt.EditRole:
+                return False
+            af, key = self.files[idx.row()], MUSIC_COLS[idx.column()][0]
+            value = str(value or "")
+            if key in ("track", "disc"):
+                try:
+                    value = join_num(*split_num(value))
+                except ValueError:
+                    return False
+            if af.tags.get(key, "") == value:
+                return False
+            af.tags[key] = value
+            af.status = af.status_msg = ""
+            self.row_changed(idx.row())
+            self.cellEdited.emit()
+            return True
+
+    class MusicProxy(QtCore.QSortFilterProxyModel):
+        def lessThan(self, a, b):
+            m = self.sourceModel()
+            return m.sort_key(a.row(), a.column()) < m.sort_key(b.row(), b.column())
+
+    class TagField(QtWidgets.QWidget):
+        """One editable tag in the side panel. Shows ‹different values› for a mixed selection."""
+        edited = Signal(str, str)
+
+        def __init__(self, key, multiline=False):
+            super().__init__()
+            self.key, self.multiline, self._loading = key, multiline, False
+            h = QtWidgets.QHBoxLayout(self)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(2)
+            if multiline:
+                self.ed = QtWidgets.QPlainTextEdit()
+                self.ed.setTabChangesFocus(True)
+                self.ed.setFixedHeight(int(self.fontMetrics().lineSpacing() * 3.6))
+                self.ed.textChanged.connect(self._changed)
+            else:
+                self.ed = QtWidgets.QLineEdit()
+                self.ed.textEdited.connect(self._changed)
+                if key in ("track", "disc"):
+                    self.ed.setValidator(QtGui.QRegularExpressionValidator(
+                        QtCore.QRegularExpression(r"\d*(/\d*)?"), self.ed))
+                    self.ed.setToolTip("A number, or number/total — e.g. 3 or 3/12")
+                elif key not in SINGLE_VALUE:
+                    self.ed.setToolTip(f"Separate several values with “{MULTI_SEP.strip()}”")
+            self.ed.setObjectName("tagedit")
+            self.clr = QtWidgets.QToolButton()
+            self.clr.setText("✕")
+            self.clr.setAutoRaise(True)
+            self.clr.setToolTip("Clear this field on the selected file(s)")
+            self.clr.clicked.connect(self._clear)
+            h.addWidget(self.ed, 1)
+            h.addWidget(self.clr, 0, Qt.AlignTop)
+
+        def text(self):
+            return self.ed.toPlainText() if self.multiline else self.ed.text()
+
+        def _set_text(self, t):
+            if self.text() != t:
+                if self.multiline:
+                    self.ed.setPlainText(t)
+                else:
+                    self.ed.setText(t)
+
+        def load(self, values: set, changed: bool, enabled: bool):
+            self._loading = True
+            mixed = len(values) > 1
+            val = "" if mixed else next(iter(values), "")
+            self._set_text(val)
+            self.ed.setPlaceholderText("‹different values›" if mixed else "")
+            self.clr.setEnabled(enabled and (mixed or bool(val)))
+            self.ed.setProperty("changed", "true" if changed else "false")
+            repolish(self.ed)
+            self.setEnabled(enabled)
+            self._loading = False
+
+        def _changed(self, *_):
+            if not self._loading:
+                self.edited.emit(self.key, self.text())
+
+        def _clear(self):
+            self._loading = True
+            self._set_text("")
+            self._loading = False
+            self.edited.emit(self.key, "")
+
+    class CoverLabel(QtWidgets.QLabel):
+        imageDropped = Signal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.setObjectName("cover")
+            self.setAlignment(Qt.AlignCenter)
+            self.setFixedSize(190, 190)
+            self.setAcceptDrops(True)
+            self.setWordWrap(True)
+
+        def dragEnterEvent(self, e):
+            if self.isEnabled() and e.mimeData().hasUrls():
+                e.acceptProposedAction()
+
+        def dropEvent(self, e):
+            for u in e.mimeData().urls():
+                if u.isLocalFile():
+                    self.imageDropped.emit(u.toLocalFile())
+                    e.acceptProposedAction()
+                    return
+
+    class SaveWorker(QThread):
+        progress = Signal(int, int, str)
+        fileDone = Signal(int, bool, str, object)
+        logLine = Signal(str)
+
+        def __init__(self, jobs):
+            super().__init__()
+            self.jobs = jobs                        # list of (row, AudioFile)
+
+        def run(self):
+            total = len(self.jobs)
+            for k, (row, af) in enumerate(self.jobs):
+                self.progress.emit(k, total, af.rel)
+                try:
+                    msg = write_audio(af)
+                    new = read_audio(af.path)
+                    new.rel = af.rel
+                    new.status, new.status_msg = "ok", "Saved — " + msg
+                    self.logLine.emit(f"  ✓ {af.rel}: {msg}")
+                    self.fileDone.emit(row, True, msg, new)
+                except Exception as e:  # noqa: BLE001
+                    self.logLine.emit(f"  ✗ {af.rel}: {e}")
+                    self.fileDone.emit(row, False, str(e), None)
+            self.progress.emit(total, total, "")
+
+    class MusicPage(QtWidgets.QWidget):
+        titleChanged = Signal()
+
+        def __init__(self, settings, log):
+            super().__init__()
+            self.settings, self.log = settings, log
+            self.root: Path | None = None
+            self.probe_worker = None
+            self.save_worker = None
+            self.sel_files: list[AudioFile] = []
+            self.model = MusicModel()
+            v = QtWidgets.QVBoxLayout(self)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(0)
+
+            tb = QtWidgets.QToolBar()
+            tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            self.act_open = tb.addAction("📂 Open folder…", self.choose_folder)
+            self.act_open.setShortcut(QtGui.QKeySequence.Open)
+            self.act_rescan = tb.addAction("⟳ Rescan", self.rescan)
+            self.act_rescan.setShortcut(QtGui.QKeySequence.Refresh)
+            self.recursive_cb = QtWidgets.QCheckBox("Include subfolders")
+            self.recursive_cb.setChecked(settings.value("music_recursive", False, type=bool))
+            self.recursive_cb.toggled.connect(self._recursive_toggled)
+            tb.addSeparator()
+            tb.addWidget(self.recursive_cb)
+            tb.addSeparator()
+            self.search = QtWidgets.QLineEdit()
+            self.search.setPlaceholderText("Filter…")
+            self.search.setClearButtonEnabled(True)
+            self.search.setMaximumWidth(280)
+            self.search.setToolTip("Show only files whose name or tags contain this text")
+            tb.addWidget(self.search)
+            v.addWidget(tb)
+
+            if not HAVE_MUTAGEN:
+                for a in (self.act_open, self.act_rescan):
+                    a.setEnabled(False)
+                lbl = QtWidgets.QLabel("Editing music tags needs the <b>mutagen</b> package.<br><br>"
+                                       "<code>pip install mutagen</code><br><br>then restart the app.")
+                lbl.setAlignment(Qt.AlignCenter)
+                lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                v.addWidget(lbl, 1)
+                self.save_btn = None
+                return
+
+            self.proxy = MusicProxy()
+            self.proxy.setSourceModel(self.model)
+            self.proxy.setFilterKeyColumn(-1)
+            self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
+            self.search.textChanged.connect(self.proxy.setFilterFixedString)
+            self.model.cellEdited.connect(self._cell_edited)
+
+            self.table = QtWidgets.QTableView()
+            self.table.setModel(self.proxy)
+            self.table.setSortingEnabled(True)
+            self.table.sortByColumn(0, Qt.AscendingOrder)
+            self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+            self.table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+            self.table.setEditTriggers(QtWidgets.QAbstractItemView.DoubleClicked
+                                       | QtWidgets.QAbstractItemView.EditKeyPressed)
+            self.table.setAlternatingRowColors(True)
+            self.table.setWordWrap(False)
+            self.table.verticalHeader().setVisible(False)
+            self.table.verticalHeader().setDefaultSectionSize(int(self.fontMetrics().height() * 1.7))
+            hh = self.table.horizontalHeader()
+            hh.setSectionsMovable(True)
+            hh.setHighlightSections(False)
+            for c, (key, _) in enumerate(MUSIC_COLS):
+                self.table.setColumnWidth(c, MUSIC_WIDTHS.get(key, 100))
+            state = settings.value("music_header")
+            if state is not None:
+                hh.restoreState(state)
+            self.table.selectionModel().selectionChanged.connect(self._sel_changed)
+
+            self.stack = QtWidgets.QStackedWidget()
+            empty = QtWidgets.QLabel("🎵  Open a folder with music (Ctrl+O) or drag one here\n\n"
+                                     "Select one or more files to edit their tags · double-click a cell to edit it\n"
+                                     + " ".join(sorted(AUDIO_EXTS)))
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setStyleSheet("color: palette(mid);")
+            self.stack.addWidget(empty)
+            self.stack.addWidget(self.table)
+
+            panel_scroll = QtWidgets.QScrollArea()
+            panel_scroll.setWidgetResizable(True)
+            panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            panel_scroll.setWidget(self._build_panel())
+            panel_scroll.setMinimumWidth(340)
+
+            split = QtWidgets.QSplitter(Qt.Horizontal)
+            split.addWidget(self.stack)
+            split.addWidget(panel_scroll)
+            split.setStretchFactor(0, 1)
+            split.setStretchFactor(1, 0)
+            split.setSizes([1020, 380])
+            split.setChildrenCollapsible(False)
+            v.addWidget(split, 1)
+
+            bottom = QtWidgets.QWidget()
+            bl = QtWidgets.QHBoxLayout(bottom)
+            bl.setContentsMargins(10, 6, 10, 8)
+            self.status_lbl = QtWidgets.QLabel("")
+            self.progress = QtWidgets.QProgressBar()
+            self.progress.setFixedWidth(300)
+            self.progress.setVisible(False)
+            self.reset_all_btn = QtWidgets.QPushButton("↺ Reset all")
+            self.reset_all_btn.setToolTip("Discard every pending tag change")
+            self.reset_all_btn.clicked.connect(self.reset_all)
+            self.save_btn = QtWidgets.QPushButton("Save changes")
+            self.save_btn.setObjectName("apply")
+            self.save_btn.setShortcut(QtGui.QKeySequence.Save)
+            self.save_btn.setToolTip("Write all pending tag changes to the files (Ctrl+S)")
+            self.save_btn.clicked.connect(self.save_changes)
+            bl.addWidget(self.status_lbl, 1)
+            bl.addWidget(self.progress)
+            bl.addWidget(self.reset_all_btn)
+            bl.addWidget(self.save_btn)
+            v.addWidget(bottom)
+
+            self._load_panel()
+            self._update_ui()
+
+        # ── side panel ─────────────────────────────────────────────────────
+        def _build_panel(self):
+            w = QtWidgets.QWidget()
+            v = QtWidgets.QVBoxLayout(w)
+            v.setContentsMargins(8, 8, 8, 8)
+            self.panel_head = QtWidgets.QLabel()
+            self.panel_head.setObjectName("panelhead")
+            self.panel_head.setWordWrap(True)
+            v.addWidget(self.panel_head)
+
+            g = QtWidgets.QGroupBox("Cover art")
+            gl = QtWidgets.QVBoxLayout(g)
+            self.cover_lbl = CoverLabel()
+            self.cover_lbl.imageDropped.connect(self._set_cover_from_file)
+            gl.addWidget(self.cover_lbl, 0, Qt.AlignHCenter)
+            self.cover_info = QtWidgets.QLabel()
+            self.cover_info.setAlignment(Qt.AlignCenter)
+            self.cover_info.setWordWrap(True)
+            gl.addWidget(self.cover_info)
+            h = QtWidgets.QHBoxLayout()
+            self.cover_replace = QtWidgets.QPushButton("Replace…")
+            self.cover_replace.setToolTip("Set a new front cover on the selected file(s).\n"
+                                          "Replaces every embedded image. You can also drop an image on the box.")
+            self.cover_replace.clicked.connect(self._replace_cover)
+            self.cover_export = QtWidgets.QPushButton("Export…")
+            self.cover_export.setToolTip("Save the cover image to a file")
+            self.cover_export.clicked.connect(self._export_cover)
+            self.cover_remove = QtWidgets.QPushButton("Remove")
+            self.cover_remove.setToolTip("Remove all embedded images from the selected file(s)")
+            self.cover_remove.clicked.connect(self._remove_cover)
+            for b in (self.cover_replace, self.cover_export, self.cover_remove):
+                h.addWidget(b)
+            gl.addLayout(h)
+            v.addWidget(g)
+
+            g2 = QtWidgets.QGroupBox("Tags")
+            form = QtWidgets.QFormLayout(g2)
+            form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
+            self.fields: dict[str, TagField] = {}
+            for key, label in TAG_FIELDS:
+                f = TagField(key, multiline=(key == "comment"))
+                f.edited.connect(self._field_edited)
+                form.addRow(label + ":", f)
+                self.fields[key] = f
+            v.addWidget(g2)
+
+            g3 = QtWidgets.QGroupBox("File")
+            l3 = QtWidgets.QVBoxLayout(g3)
+            self.file_info = QtWidgets.QLabel()
+            self.file_info.setWordWrap(True)
+            self.file_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            l3.addWidget(self.file_info)
+            v.addWidget(g3)
+
+            self.revert_btn = QtWidgets.QPushButton("↺ Revert selected")
+            self.revert_btn.setToolTip("Discard pending changes for the selected file(s)")
+            self.revert_btn.clicked.connect(self._revert_selected)
+            v.addWidget(self.revert_btn)
+            v.addStretch(1)
+            return w
+
+        def _load_panel(self):
+            sel = self.sel_files
+            n = len(sel)
+            if not n:
+                self.panel_head.setText("No file selected")
+            elif n == 1:
+                self.panel_head.setText(sel[0].path.name)
+            else:
+                self.panel_head.setText(f"{n} files selected")
+            for key, f in self.fields.items():
+                f.load({af.tags.get(key, "") for af in sel},
+                       any(af.tags.get(key, "") != af.orig.get(key, "") for af in sel), bool(n))
+            self._load_cover()
+            if n == 1:
+                af = sel[0]
+                try:
+                    size = fmt_size(af.path.stat().st_size)
+                except OSError:
+                    size = "?"
+                self.file_info.setText(f"{fmt_audio(af, long=True)}<br>{fmt_len(af.duration)} · {size}"
+                                       f"<br><span style='color:gray'>{af.path}</span>")
+            elif n:
+                fmts = sorted({af.fmt for af in sel})
+                self.file_info.setText(f"{n} files · {fmt_len(sum(af.duration for af in sel))} total"
+                                       f"<br>{', '.join(fmts)}")
+            else:
+                self.file_info.setText("")
+            self.revert_btn.setEnabled(any(af.is_dirty() for af in sel))
+
+        def _load_cover(self):
+            sel = self.sel_files
+            arts = [af for af in sel if af.art_supported]
+            covers = [af.cover() for af in arts]
+            distinct = {c[0] if c else None for c in covers}
+            lbl, info = self.cover_lbl, ""
+            lbl.setPixmap(QtGui.QPixmap())
+            single = covers[0] if len(distinct) == 1 and covers else None
+            if not sel:
+                lbl.setText("")
+            elif not arts:
+                lbl.setText("Cover art isn't supported for WMA")
+            elif len(distinct) > 1:
+                lbl.setText("‹different covers›")
+            elif single is None:
+                lbl.setText("No cover\n\nDrop an image here")
+            else:
+                data, mime = single
+                img = QtGui.QImage.fromData(data)
+                if img.isNull():
+                    lbl.setText("Can't display this image")
+                else:
+                    pm = QtGui.QPixmap.fromImage(img)
+                    dpr = lbl.devicePixelRatioF()
+                    pm = pm.scaled(int((lbl.width() - 4) * dpr), int((lbl.height() - 4) * dpr),
+                                   Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    pm.setDevicePixelRatio(dpr)
+                    lbl.setPixmap(pm)
+                    info = f"{mime.split('/')[-1].upper()} · {img.width()}×{img.height()} · {fmt_size(len(data))}"
+                extra = sum(len(af.pictures) - 1 for af in arts if not af.art_set and af.pictures)
+                if extra and len(arts) == 1:
+                    info += f"<br>+{extra} more embedded image(s)"
+            skipped = len(sel) - len(arts)
+            if arts and skipped:
+                info += f"<br>{skipped} WMA file(s) can't have cover art"
+            self.cover_info.setText(info)
+            lbl.setProperty("changed", "true" if any(af.art_set for af in arts) else "false")
+            repolish(lbl)
+            self.cover_lbl.setEnabled(bool(arts))
+            self.cover_replace.setEnabled(bool(arts))
+            self.cover_export.setEnabled(single is not None)
+            self.cover_remove.setEnabled(any(c for c in covers))
+
+        def _field_edited(self, key, value):
+            for af in self.sel_files:
+                af.tags[key] = value
+                af.status = af.status_msg = ""
+            self.model.files_changed(self.sel_files)
+            f = self.fields[key]
+            f.load({value} if self.sel_files else set(),
+                   any(af.tags.get(key, "") != af.orig.get(key, "") for af in self.sel_files),
+                   bool(self.sel_files))
+            self.revert_btn.setEnabled(any(af.is_dirty() for af in self.sel_files))
+            self._update_ui()
+
+        def _cell_edited(self):
+            self._load_panel()
+            self._update_ui()
+
+        def _sel_changed(self, *_):
+            rows = sorted(self.proxy.mapToSource(i).row() for i in self.table.selectionModel().selectedRows())
+            self.sel_files = [self.model.files[r] for r in rows if not self.model.files[r].error]
+            self._load_panel()
+
+        def _covers_changed(self, targets, what):
+            for af in targets:
+                af.status = af.status_msg = ""
+            self.model.files_changed(targets)
+            self._load_panel()
+            self._update_ui()
+            skipped = len(self.sel_files) - len(targets)
+            self._flash(f"{what} on {len(targets)} file(s)"
+                        + (f" · skipped {skipped} WMA file(s)" if skipped else ""))
+
+        def _replace_cover(self):
+            start = self.settings.value("cover_dir", str(self.root or Path.home()))
+            p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Choose a cover image", start, IMAGE_FILTER)
+            if p:
+                self.settings.setValue("cover_dir", str(Path(p).parent))
+                self._set_cover_from_file(p)
+
+        def _set_cover_from_file(self, p):
+            try:
+                data = Path(p).read_bytes()
+            except OSError as e:
+                self._flash(f"Could not read image: {e}")
+                return
+            mime = image_mime(data)
+            if not mime:                    # convert anything else Qt can read to PNG / JPEG
+                img = QtGui.QImage.fromData(data)
+                if img.isNull():
+                    self._flash(f"“{Path(p).name}” isn't an image the app can read.")
+                    return
+                buf = QtCore.QBuffer()
+                buf.open(QtCore.QIODevice.WriteOnly)
+                fmt = "PNG" if img.hasAlphaChannel() else "JPEG"
+                img.save(buf, fmt, 92)
+                data, mime = bytes(buf.data()), f"image/{fmt.lower()}"
+            targets = [af for af in self.sel_files if af.art_supported]
+            for af in targets:
+                af.set_cover((data, mime))
+            self._covers_changed(targets, "New cover set")
+
+        def _remove_cover(self):
+            targets = [af for af in self.sel_files if af.art_supported and af.cover()]
+            for af in targets:
+                af.set_cover(None)
+            self._covers_changed(targets, "Cover removed")
+
+        def _export_cover(self):
+            covers = {af.cover() for af in self.sel_files if af.art_supported}
+            if len(covers) != 1 or None in covers:
+                return
+            data, mime = covers.pop()
+            ext = ".png" if mime == "image/png" else ".jpg"
+            first = self.sel_files[0]
+            name = (first.tags.get("album") or first.path.stem or "cover").replace("/", "-") + ext
+            start = str(Path(self.settings.value("cover_dir", str(first.path.parent))) / name)
+            p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export cover", start, f"Image (*{ext})")
+            if not p:
+                return
+            try:
+                Path(p).write_bytes(data)
+                self.settings.setValue("cover_dir", str(Path(p).parent))
+                self._flash(f"Cover saved to {p}")
+            except OSError as e:
+                self._flash(f"Could not save cover: {e}")
+
+        def _revert_selected(self):
+            for af in self.sel_files:
+                af.reset()
+            self.model.files_changed(self.sel_files)
+            self._load_panel()
+            self._update_ui()
+
+        def reset_all(self):
+            for af in self.model.files:
+                af.reset()
+                af.status = af.status_msg = ""
+            if self.model.files:
+                self.model.dataChanged.emit(self.model.index(0, 0),
+                                            self.model.index(len(self.model.files) - 1, len(MUSIC_COLS) - 1))
+            self._load_panel()
+            self._update_ui()
+
+        # ── folder handling ────────────────────────────────────────────────
+        def choose_folder(self):
+            start = str(self.root or self.settings.value("music_last_folder", str(Path.home())))
+            d = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose a folder with music", start)
+            if d:
+                self.open_folder(Path(d))
+
+        def open_paths(self, paths: list[Path]):
+            for p in paths:
+                if p.is_dir():
+                    self.open_folder(p)
+                    return
+                if p.is_file():
+                    self.open_folder(p.parent)
+                    return
+
+        def _recursive_toggled(self, v):
+            self.settings.setValue("music_recursive", v)
+            if self.root:
+                self.rescan()
+
+        def _confirm_discard(self) -> bool:
+            n = self.dirty_count()
+            if not n:
+                return True
+            return QtWidgets.QMessageBox.question(
+                self, APP_NAME, f"Discard pending tag changes for {n} file(s)?",
+                QtWidgets.QMessageBox.Discard | QtWidgets.QMessageBox.Cancel
+            ) == QtWidgets.QMessageBox.Discard
+
+        def open_folder(self, path: Path):
+            if not HAVE_MUTAGEN or self.busy() or not self._confirm_discard():
+                return
+            self.root = path
+            self.settings.setValue("music_last_folder", str(path))
+            self.titleChanged.emit()
+            self._start_probe()
+
+        def rescan(self):
+            if self.root and not self.busy() and self._confirm_discard():
+                self._start_probe()
+
+        def _start_probe(self):
+            self.model.set_files([])
+            self.sel_files = []
+            self._load_panel()
+            self.stack.setCurrentIndex(0)
+            self.progress.setVisible(True)
+            self.progress.setRange(0, 0)
+            self.status_lbl.setText("Scanning…")
+            self.probe_worker = ProbeWorker(self.root, self.recursive_cb.isChecked(), list_audio, read_audio)
+            self.probe_worker.progress.connect(self._probe_progress)
+            self.probe_worker.finishedProbe.connect(self._probe_done)
+            self._update_ui()
+            self.probe_worker.start()
+
+        def _probe_progress(self, done, total):
+            self.progress.setRange(0, max(total, 1))
+            self.progress.setValue(done)
+            self.status_lbl.setText(f"Reading tags… {done} / {total}")
+
+        def _probe_done(self, results):
+            self.probe_worker.wait()
+            self.probe_worker = None
+            self.progress.setVisible(False)
+            if results and isinstance(results[0], str):
+                QtWidgets.QMessageBox.warning(self, APP_NAME, f"Could not read folder:\n{results[0]}")
+                results = []
+            self.model.set_files(results)
+            self.stack.setCurrentIndex(1 if results else 0)
+            errs = sum(1 for af in results if af.error)
+            if results:
+                self._flash(f"Found {len(results)} audio file(s)" + (f", {errs} unreadable" if errs else ""))
+            else:
+                self._flash("No audio files found (" + " ".join(sorted(AUDIO_EXTS)) + ")")
+            self._update_ui()
+
+        # ── save ───────────────────────────────────────────────────────────
+        def save_changes(self):
+            jobs = [(i, af) for i, af in enumerate(self.model.files) if af.is_dirty()]
+            if not jobs or self.busy():
+                return
+            self.log(f"── Saving tags for {len(jobs)} file(s) ──")
+            self.save_worker = SaveWorker(jobs)
+            self.save_worker.progress.connect(self._save_progress)
+            self.save_worker.fileDone.connect(self._save_file_done)
+            self.save_worker.logLine.connect(self.log)
+            self.save_worker.finished.connect(self._save_finished)
+            self._ok = self._fail = 0
+            self.progress.setRange(0, len(jobs))
+            self.progress.setValue(0)
+            self.progress.setVisible(True)
+            self._update_ui()
+            self.save_worker.start()
+
+        def _save_progress(self, k, total, name):
+            self.progress.setValue(k)
+            if name:
+                self.status_lbl.setText(f"Saving {k + 1} / {total}: {name}")
+
+        def _save_file_done(self, row, ok, msg, new):
+            if ok:
+                self._ok += 1
+                self.model.replace(row, new)
+            else:
+                self._fail += 1
+                af = self.model.files[row]
+                af.status, af.status_msg = "fail", msg
+                self.model.row_changed(row)
+
+        def _save_finished(self):
+            self.save_worker.wait()
+            self.save_worker = None
+            self.progress.setVisible(False)
+            self._sel_changed()             # selected rows now hold the freshly read files
+            self._update_ui()
+            msg = f"Saved {self._ok} file(s)" + (f", {self._fail} failed (see the log)" if self._fail else "")
+            self._flash(msg)
+
+        # ── misc ───────────────────────────────────────────────────────────
+        def busy(self) -> bool:
+            return bool(self.probe_worker or self.save_worker)
+
+        def dirty_count(self) -> int:
+            return sum(af.is_dirty() for af in self.model.files)
+
+        def _update_ui(self):
+            busy = self.busy()
+            n = self.dirty_count()
+            self.save_btn.setText(f"Save changes ({n})" if n else "Save changes")
+            self.save_btn.setEnabled(bool(n) and not busy)
+            self.reset_all_btn.setEnabled(bool(n) and not busy)
+            self.stack.setEnabled(not busy)
+            self.panel_head.parentWidget().setEnabled(not busy)
+            self.act_open.setEnabled(not busy)
+            self.act_rescan.setEnabled(not busy and self.root is not None)
+            self.recursive_cb.setEnabled(not busy)
+
+        def _flash(self, msg):
+            self.status_lbl.setText(msg)
+            self.log(msg)
+
+        def wait_idle(self):
+            for w in (self.probe_worker, self.save_worker):
+                if w:
+                    w.wait(15000)
+
+        def save_state(self):
+            if HAVE_MUTAGEN:
+                self.settings.setValue("music_header", self.table.horizontalHeader().saveState())
+
     # ── main window ────────────────────────────────────────────────────────
     class MainWindow(QtWidgets.QMainWindow):
         def __init__(self):
@@ -1565,9 +2747,8 @@ def run_gui(start_folder: str | None = None) -> int:
             self.font_pt = float(self.settings.value("font_pt", QtWidgets.QApplication.font().pointSizeF() or 10))
             self._apply_style()
 
-            # toolbar
-            tb = self.addToolBar("Main")
-            tb.setMovable(False)
+            # track-setter toolbar (lives inside its tab)
+            tb = QtWidgets.QToolBar("Track setter")
             tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
             self.act_open = tb.addAction("📂 Open folder…", self.choose_folder)
             self.act_open.setShortcut(QtGui.QKeySequence.Open)
@@ -1581,18 +2762,19 @@ def run_gui(start_folder: str | None = None) -> int:
             tb.addSeparator()
             tb.addAction("☑ Select all", lambda: self._select_all(True))
             tb.addAction("☐ Select none", lambda: self._select_all(False))
-            spacer = QtWidgets.QWidget()
-            spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
-            tb.addWidget(spacer)
-            a = tb.addAction("A−", lambda: self._zoom(-1))
+
+            # global actions — shown at the right of the tab bar
+            corner = QtWidgets.QToolBar()
+            corner.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            a = corner.addAction("A−", lambda: self._zoom(-1))
             a.setShortcut(QtGui.QKeySequence.ZoomOut)
             a.setToolTip("Smaller text (Ctrl −)")
-            a = tb.addAction("A+", lambda: self._zoom(+1))
+            a = corner.addAction("A+", lambda: self._zoom(+1))
             a.setShortcuts([QtGui.QKeySequence.ZoomIn, QtGui.QKeySequence("Ctrl+=")])
             a.setToolTip("Larger text (Ctrl +)")
-            self.act_deps = tb.addAction("🧰 Dependencies", self.show_deps)
+            self.act_deps = corner.addAction("🧰 Dependencies", self.show_deps)
             self.act_deps.setToolTip("Check, install or update ffmpeg and MKVToolNix")
-            self.act_log = tb.addAction("📝 Log")
+            self.act_log = corner.addAction("📝 Log")
             self.act_log.setCheckable(True)
 
             # center: stacked (empty page / list)
@@ -1645,13 +2827,24 @@ def run_gui(start_folder: str | None = None) -> int:
             bl.addWidget(self.cancel_btn)
             bl.addWidget(self.apply_btn)
 
-            central = QtWidgets.QWidget()
-            cl = QtWidgets.QVBoxLayout(central)
+            track_page = QtWidgets.QWidget()
+            cl = QtWidgets.QVBoxLayout(track_page)
             cl.setContentsMargins(0, 0, 0, 0)
             cl.setSpacing(0)
+            cl.addWidget(tb)
             cl.addWidget(split, 1)
             cl.addWidget(bottom)
-            self.setCentralWidget(central)
+
+            self.music = MusicPage(self.settings, lambda m: self.log.appendPlainText(m))
+            self.music.titleChanged.connect(self._update_title)
+            self.tabs = QtWidgets.QTabWidget()
+            self.tabs.setDocumentMode(True)
+            self.tabs.addTab(track_page, "🎬 Track Setter")
+            self.tabs.addTab(self.music, "🎵 Music Tags")
+            self.tabs.setCornerWidget(corner, Qt.TopRightCorner)
+            self.tabs.setCurrentIndex(min(1, max(0, int(self.settings.value("tab", 0)))))
+            self.tabs.currentChanged.connect(self._tab_changed)
+            self.setCentralWidget(self.tabs)
 
             # log dock
             self.log = QtWidgets.QPlainTextEdit()
@@ -1665,6 +2858,7 @@ def run_gui(start_folder: str | None = None) -> int:
             dock.visibilityChanged.connect(self.act_log.setChecked)
 
             self._update_ui()
+            self._update_title()
 
         # ── side panel ─────────────────────────────────────────────────────
         def _build_side_panel(self):
@@ -1795,7 +2989,7 @@ def run_gui(start_folder: str | None = None) -> int:
                 return
             self.root = path
             self.settings.setValue("last_folder", str(path))
-            self.setWindowTitle(f"{APP_NAME} — {path}")
+            self._update_title()
             self._start_probe()
 
         def rescan(self):
@@ -1966,6 +3160,14 @@ def run_gui(start_folder: str | None = None) -> int:
                 self.apply_worker.cancel()
 
         # ── misc ───────────────────────────────────────────────────────────
+        def _tab_changed(self, i):
+            self.settings.setValue("tab", i)
+            self._update_title()
+
+        def _update_title(self):
+            root = self.music.root if self.tabs.currentWidget() is self.music else self.root
+            self.setWindowTitle(f"{APP_NAME} — {root}" if root else APP_NAME)
+
         def show_deps(self):
             if self._busy():
                 return
@@ -2012,6 +3214,9 @@ def run_gui(start_folder: str | None = None) -> int:
                 e.acceptProposedAction()
 
         def dropEvent(self, e):
+            if self.tabs.currentWidget() is self.music:
+                self.music.open_paths([Path(u.toLocalFile()) for u in e.mimeData().urls()])
+                return
             for u in e.mimeData().urls():
                 p = Path(u.toLocalFile())
                 if p.is_dir():
@@ -2022,6 +3227,15 @@ def run_gui(start_folder: str | None = None) -> int:
                     return
 
         def closeEvent(self, e):
+            if self.music.save_worker:
+                QtWidgets.QMessageBox.information(self, APP_NAME, "Tags are being saved — please wait.")
+                e.ignore()
+                return
+            if self.music.dirty_count() and QtWidgets.QMessageBox.question(
+                    self, APP_NAME, f"You have unsaved tag changes for {self.music.dirty_count()} "
+                    "music file(s). Quit anyway?") != QtWidgets.QMessageBox.Yes:
+                e.ignore()
+                return
             if self.apply_worker:
                 if QtWidgets.QMessageBox.question(
                         self, APP_NAME, "Changes are being applied. Cancel and quit?\n"
@@ -2039,6 +3253,8 @@ def run_gui(start_folder: str | None = None) -> int:
                     return
             if self.probe_worker:
                 self.probe_worker.wait(5000)
+            self.music.wait_idle()
+            self.music.save_state()
             e.accept()
 
     # ── startup ────────────────────────────────────────────────────────────
@@ -2056,7 +3272,12 @@ def run_gui(start_folder: str | None = None) -> int:
     win = MainWindow()
     win.show()
     if start_folder and Path(start_folder).is_dir():
-        QtCore.QTimer.singleShot(0, lambda: win.open_folder(Path(start_folder).resolve()))
+        def open_start():
+            if win.tabs.currentWidget() is win.music:
+                win.music.open_folder(Path(start_folder).resolve())
+            else:
+                win.open_folder(Path(start_folder).resolve())
+        QtCore.QTimer.singleShot(0, open_start)
     return app.exec()
 
 

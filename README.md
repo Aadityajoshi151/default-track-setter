@@ -4,6 +4,9 @@ A cross-platform desktop app (macOS · Windows · Linux) for bulk-setting the
 **default audio and subtitle tracks** in `.mkv`, `.mp4`, `.m4v` and `.mov`
 files, and for **removing languages you don't want**. It never re-encodes.
 
+A separate **🎵 Music Tags** tab edits the metadata and cover art of your music
+files. It works entirely offline.
+
 ![rows of files with clickable track chips](docs/screenshot.png)
 
 ## Using it
@@ -26,6 +29,33 @@ files, and for **removing languages you don't want**. It never re-encodes.
 
 **A−/A+** (Ctrl −/+) changes the text size, and the setting is remembered.
 
+## Music Tags tab
+
+Switch to **🎵 Music Tags** at the top of the window. It works on
+MP3, FLAC, M4A/M4B (AAC and ALAC), Ogg Vorbis, Opus, WAV, AIFF and WMA.
+
+1. Open a folder (Ctrl/⌘ O) or drag one onto the window. **Include subfolders**
+   scans a whole library.
+2. Select one or more files in the table (Shift/Ctrl-click, Ctrl/⌘ A for all).
+   The panel on the right edits **title, artist, album, album artist, year,
+   track, disc, genre, composer and comment**.
+   - With several files selected, a field whose values differ shows
+     *‹different values›*. It's left alone unless you type in it. Whatever you
+     type is set on every selected file. **✕** clears the field on all of them.
+   - Separate multiple values with `;` (e.g. `Artist A; Artist B`).
+   - Track and disc take `3` or `3/12`.
+   - You can also double-click a cell in the table to edit it.
+3. **Cover art**: **Replace…** (or drop an image on the box) sets a new front
+   cover on the selected files. **Export…** saves it, and **Remove** deletes it.
+   JPEG and PNG are stored as they are. Other formats (WebP, BMP, …) are converted.
+   Replace and Remove act on every embedded image. WMA files can't have cover art.
+4. Edited cells turn orange. Press **Save changes** (Ctrl/⌘ S). **↺ Revert
+   selected** and **↺ Reset all** discard pending edits.
+
+Tags are written in place with [mutagen](https://mutagen.readthedocs.io/).
+Only the fields you changed are touched, the audio data is never rewritten,
+and ID3v2.3 files stay v2.3. WMA files store the track number only, not the total.
+
 ## How files are changed
 
 | Change | MKV | MP4 / M4V / MOV |
@@ -40,8 +70,9 @@ attachments and tags are kept.
 
 ## Requirements
 
-- Python 3.9+ and `pip install PySide6` (not needed if you use a prebuilt binary)
-- **ffmpeg** and **MKVToolNix**. The app can install and update these for you (see below).
+- Python 3.9+ and `pip install PySide6 mutagen` (not needed if you use a prebuilt binary)
+- **ffmpeg** and **MKVToolNix** for the video tab. The app can install and update these for you (see below).
+  The Music Tags tab doesn't need them.
 
 ### Installing and updating ffmpeg and MKVToolNix from the app
 
